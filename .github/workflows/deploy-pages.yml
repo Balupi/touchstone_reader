@@ -22,9 +22,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # The SDK comes from global.json, not "10.0.x": the newest 10.0 SDK
+      # carries a different F# compiler than the one used locally, and that
+      # difference once shipped a miscompiled loop (dotnet/fsharp#20732) that
+      # no local build could reproduce. See CLAUDE.md.
       - uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: "10.0.x"
+          global-json-file: global.json
 
       - name: Publish
         run: dotnet publish Web/TouchstoneReader.Web.fsproj -c Release -o publish

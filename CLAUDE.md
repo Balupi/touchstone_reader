@@ -117,6 +117,10 @@ miscompiles an integer `for` loop in optimized builds when its start or end expr
 lambda. The deployed app threw `IndexOutOfRangeException` in `Ild.upperEnvelope` on every render, while
 the same commit built locally, ran natively and in a local Release WASM build without a fault.
 
+- **The SDK is now pinned** in `global.json` (10.0.404, `rollForward: latestPatch`), and the workflow
+  installs from that file (`global-json-file`) instead of `10.0.x`, so CI and the local machine compile
+  with the same feature band. A sandbox with an older SDK can't build the repo as-is; build a copy without
+  `global.json` there, and remember its compiler is then not the one that ships.
 - **Keep loop bounds out of the range expression.** Compute them into a `let` first and loop over plain
   values (`let lo = max 0 (k - w)` … `for q in lo .. hi do`). Same for `0 .. (min a b) - 1`. A grep for
   `for .* in .*(min|max|\().*\.\.` finds the pattern.
