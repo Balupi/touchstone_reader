@@ -104,6 +104,26 @@ else entirely.
 - **Reserved-word attributes need double-backtick escaping** in Bolero's `attr` module — e.g. the
   `type`, `class`, and `open` attributes, since those are F# keywords.
 
+### The Pages build uses a different F# compiler than yours — a green local build proves less than it looks
+`deploy-pages.yml` asks `setup-dotnet` for `10.0.x`, which installs the newest SDK (10.0.404 at the
+time of the IL Deviation release), while a local machine or sandbox may sit on an older feature band
+(10.0.1xx). Their F# compilers differ, and that difference shipped a crash: dotnet/fsharp#20732
+miscompiles an integer `for` loop in optimized builds when its start or end expression binds a local —
+`for q in max 0 (k - w) .. min (n - 1) (k + w)` (inlined `max`/`min` bind locals), inside an `Array.init`
+lambda. The deployed app threw `IndexOutOfRangeException` in `Ild.upperEnvelope` on every render, while
+the same commit built locally, ran natively and in a local Release WASM build without a fault.
+
+- **Keep loop bounds out of the range expression.** Compute them into a `let` first and loop over plain
+  values (`let lo = max 0 (k - w)` … `for q in lo .. hi do`). Same for `0 .. (min a b) - 1`. A grep for
+  `for .* in .*(min|max|\().*\.\.` finds the pattern.
+- **Verify the deployed artifact, not just the commit**: load the Pages site, feed it a file through
+  `touchstoneInterop._dotNetRef.invokeMethodAsync('OnFileDropped', name, content)` and read the console.
+  Comparing `_framework/*.wasm` hashes against a local publish shows at once whether the compiler differed
+  (the runtime files matched byte for byte; `FSharp.Core` and the app assembly did not).
+- **Checking a chart by its trace count can lie.** A failed redraw leaves the previous figure in the div,
+  and the gated and ungated ILD charts both have three traces — "it works after switching modes" was the
+  stale figure. Read the console, not just the chart.
+
 ### A NuGet version bump does not invalidate the webcil cache — clean `obj/` or debug a ghost
 Blazor WASM converts every managed assembly into a WebAssembly container ("webcil") under
 `obj/<Config>/<tfm>/webcil/`, and that step's incremental check does **not** notice a changed

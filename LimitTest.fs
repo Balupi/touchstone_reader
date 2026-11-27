@@ -105,7 +105,12 @@ let evaluate (segments: LimitSegment list) (xs: float[]) (ys: float[]) =
         let failing = ResizeArray<int>()
         let mutable worst = None
 
-        for k in 0 .. (min xs.Length ys.Length) - 1 do
+        // Bound outside the range expression: `0 .. (min ...) - 1` binds the
+        // inlined min's locals inside it, the pattern dotnet/fsharp#20732
+        // miscompiles in optimized builds (see Ild.upperEnvelope).
+        let count = min xs.Length ys.Length
+
+        for k in 0 .. count - 1 do
             let mutable amount = None
 
             for s in active do

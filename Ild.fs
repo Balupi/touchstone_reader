@@ -182,9 +182,21 @@ let upperEnvelope (halfWidth: int) (ys: float[]) =
         let n = ys.Length
 
         Array.init n (fun k ->
+            // The bounds are bound before the loop on purpose. Written inline
+            // as `for q in max 0 (k - halfWidth) .. min (n - 1) (...)`, the
+            // inlined max/min bind locals inside the range expression, which
+            // trips dotnet/fsharp#20732: in an optimized build the F# compiler
+            // (SDK 10.0.404, which the Pages workflow uses) reuses that local's
+            // slot for the loop and this threw IndexOutOfRangeException in the
+            // deployed app on every render — while the 10.0.1xx compiler here
+            // produced correct code, so no local build or test could see it.
+            let lo = max 0 (k - halfWidth)
+            let hi = min (n - 1) (k + halfWidth)
             let mutable m = ys.[k]
-            for q in max 0 (k - halfWidth) .. min (n - 1) (k + halfWidth) do
+
+            for q in lo .. hi do
                 if ys.[q] > m then m <- ys.[q]
+
             m)
 
 /// The line's one-way delay τ (s) from a straight-line fit of S21's
