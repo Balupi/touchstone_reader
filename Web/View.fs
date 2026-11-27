@@ -9,6 +9,7 @@ open Elmish
 open TouchstoneReader.Touchstone
 open TouchstoneReader.LimitTest
 open TouchstoneReader.PortMap
+open TouchstoneReader.Ild
 open TouchstoneReader.TouchstonePlot
 open TouchstoneReader.Web.State
 
@@ -938,6 +939,8 @@ let private chartSection
             "Select at least one parameter above."
         elif chart = GroupDelayChart then
             "Group delay is measured on the through paths, and those can't be named until each file's port layout is set — see Details on the file above."
+        elif chart = IldChart then
+            "IL deviation is measured on the through paths, and those can't be named until each file's port layout is set — see Details on the file above."
         else
             "None of this chart's parameters exist in the loaded files."
 
@@ -1124,6 +1127,245 @@ let private smoothGroupDelayToggle (dispatch: Dispatch<Message>) (smooth: bool) 
             }
         }
     }
+
+/// Envelope source for the IL Deviation section, as the same segmented
+/// control Group Delay uses for its display mode, plus the margin added to
+/// the envelope's half-width once there is one. Gated without a gate set is
+/// allowed (it's then the full record, practically the ungated data) but
+/// says so, since the gate lives in a different section.
+let private ildEnvelopeControls
+    (dispatch: Dispatch<Message>)
+    (fitModel: FitModel)
+    (mode: EnvelopeMode)
+    (marginDb: float)
+    (gen: int)
+    (gateNs: (float * float) option)
+    =
+    let choice (m: EnvelopeMode) (text: string) =
+        button {
+            attr.``class`` (if mode = m then "button is-small is-info is-selected" else "button is-small")
+            on.click (fun _ -> dispatch (SetIldEnvelope m))
+            text
+        }
+
+    let modelChoice (m: FitModel) (text: string) =
+        button {
+            attr.``class`` (if fitModel = m then "button is-small is-info is-selected" else "button is-small")
+            on.click (fun _ -> dispatch (SetIldModel m))
+            text
+        }
+
+    concat {
+        div {
+            attr.``class`` "field is-grouped is-align-items-center mb-3"
+
+            p {
+                attr.``class`` "mr-2 has-text-grey"
+                "Fit:"
+            }
+
+            div {
+                attr.``class`` "buttons has-addons mb-0"
+                modelChoice SqrtLinear "a0 + a1√f + a2f"
+                modelChoice SqrtLinearQuadratic "+ a3f²"
+            }
+        }
+
+        div {
+            attr.``class`` "field is-grouped is-align-items-center mb-3"
+
+            p {
+                attr.``class`` "mr-2 has-text-grey"
+                "RL envelope:"
+            }
+
+            div {
+                attr.``class`` "buttons has-addons mb-0 mr-4"
+                choice EnvelopeOff "Off"
+                choice EnvelopeUngated "Ungated"
+                choice EnvelopeGated "TDR gate"
+            }
+
+            if mode <> EnvelopeOff then
+                concat {
+                    p {
+                        attr.``class`` "mr-2 has-text-grey"
+                        "Margin:"
+                    }
+
+                    input {
+                        attr.key (sprintf "ild-margin-%d" gen)
+                        attr.``class`` "input is-small"
+                        attr.style "width: 5rem;"
+                        attr.``type`` "number"
+                        attr.step "0.001"
+                        attr.min "0"
+                        attr.value (formatInvariant (Math.Round(marginDb, 4)))
+
+                        on.change (fun e ->
+                            match tryParseInvariant e.Value with
+                            | Some typed -> dispatch (SetIldMargin typed)
+                            | None -> ())
+                    }
+
+                    p {
+                        attr.``class`` "ml-2 is-size-7 has-text-grey"
+                        "dB"
+                    }
+                }
+        }
+
+        p {
+            attr.``class`` "is-size-7 has-text-grey mb-3"
+
+            match mode with
+            | EnvelopeGated when gateNs.IsNone ->
+                "No TDR gate set, so this is the full record (practically the ungated data). Set the gate around the near-end transition in the TDR Impedance section."
+            | EnvelopeGated ->
+                "|Γ| of both ends through the TDR section's time gate. Fit over each file's selected frequency range."
+            | EnvelopeUngated ->
+                "|Γ| of both ends as measured, widened to its running maximum over one ripple period (the far-end echo otherwise makes it dip below the real reflection), so the bound errs generous. Fit over each file's selected frequency range."
+            | EnvelopeOff -> "Fit over each file's selected frequency range."
+        }
+    }
+
+/// One row per drawn ILD curve: RMS (equal to the standard deviation, since
+/// the fit has an offset term), max |ILD|, peak-to-peak, the envelope check
+/// and the fit coefficients. Rows of files hidden via their swatch are left
+/// out, same as the limit badges: what isn't on screen isn't being judged.
+///
+/// Two readings flag a fit that doesn't suit the cable. |a0| above 0.02 dB
+/// is loss at DC, which a cable doesn't have: the model is missing curvature
+/// (on real 20 GHz assemblies the 3-term fit put a0 at about −0.045 dB, and
+/// adding f² brought it to ≈ 0). With f², fewer than 10 ripple periods in the
+/// fit range means the parabola can start absorbing ripple. The 0.02 dB is a
+/// reading aid for this table, not a spec limit.
+let private ildStatsTable (model: Model) =
+    let rows = model.IldRows |> List.filter (fun r -> not (model.HiddenFiles.Contains r.Label))
+
+    let warnCell (warn: bool) (value: string) (title: string) =
+        td {
+            if warn then
+                span {
+                    attr.``class`` "tag is-warning is-light"
+                    attr.title title
+                    value
+                }
+            else
+                Html.text value
+        }
+
+    let a0Cell (f: IldFit) =
+        warnCell
+            (abs f.A0 > 0.02)
+            (sprintf "%.4f" f.A0)
+            (match f.Model with
+             | SqrtLinear -> "Loss at DC: the 3-term model is missing curvature — try + a3f²"
+             | SqrtLinearQuadratic -> "Loss at DC: check the fit range and the de-embedding")
+
+    let periodsCell (r: IldRow) =
+        match r.RipplePeriods with
+        | None -> td { "—" }
+        | Some n ->
+            warnCell
+                (r.Fit.Model = SqrtLinearQuadratic && n < 10.0)
+                (sprintf "%.0f" n)
+                "Fewer than 10 ripple periods: the f² term can absorb ripple"
+
+    let envelopeCell (st: IldStats) =
+        match st.OverEnvelope with
+        | None -> td { "—" }
+        | Some 0 ->
+            td {
+                span {
+                    attr.``class`` "tag is-success is-light"
+                    "inside"
+                }
+            }
+        | Some n ->
+            td {
+                span {
+                    attr.``class`` "tag is-danger is-light"
+                    sprintf "%d / %d pts over" n st.Points
+                }
+            }
+
+    if rows.IsEmpty then
+        empty ()
+    else
+        div {
+            attr.``class`` "table-container mt-3"
+
+            // id "csv-ild-stats": interop.js binds every "csv-<id>" button to
+            // GetCsv("<id>"), which Main.fs answers from the model's rows.
+            div {
+                attr.``class`` "field is-grouped mb-2"
+
+                button {
+                    attr.``class`` "button is-small is-light ml-auto"
+                    attr.id "csv-ild-stats"
+                    attr.title "Tabelle als CSV herunterladen (ausgeblendete Dateien sind nicht enthalten)"
+                    "⬇ Table CSV"
+                }
+            }
+
+            table {
+                attr.``class`` "table is-narrow is-size-7"
+
+                thead {
+                    tr {
+                        th { "File" }
+                        th { "Path" }
+                        th { "ILD rms (dB)" }
+                        th { "max |ILD| (dB)" }
+                        th { "pk-pk (dB)" }
+                        th { "Envelope" }
+                        th { "a0 (dB)" }
+                        th { "a1 (dB/√GHz)" }
+                        th { "a2 (dB/GHz)" }
+                        th { "a3 (dB/GHz²)" }
+                        th { "Ripple periods" }
+                    }
+                }
+
+                tbody {
+                    forEach rows (fun r ->
+                        tr {
+                            td {
+                                // Not colorSwatch: that one carries a
+                                // per-file element id interop.js binds the
+                                // show/hide click to, and a second copy here
+                                // would duplicate it.
+                                span {
+                                    attr.style (
+                                        sprintf
+                                            "display:inline-block; width:0.8em; height:0.8em; border-radius:50%%; background-color:%s; margin-right:0.5rem;"
+                                            (fileColor r.Label)
+                                    )
+                                }
+
+                                r.Label
+                            }
+                            td { r.Param }
+                            td { sprintf "%.4f" r.Stats.Rms }
+                            td { sprintf "%.4f" r.Stats.MaxAbs }
+                            td { sprintf "%.4f" r.Stats.PeakToPeak }
+                            envelopeCell r.Stats
+                            a0Cell r.Fit
+                            td { sprintf "%.4f" r.Fit.A1 }
+                            td { sprintf "%.5f" r.Fit.A2 }
+
+                            td {
+                                match r.Fit.Model with
+                                | SqrtLinear -> "—"
+                                | SqrtLinearQuadratic -> sprintf "%.6f" r.Fit.A3
+                            }
+
+                            periodsCell r
+                        })
+                }
+            }
+        }
 
 /// Global time-gate control for the TDR section: a two-handle ns slider
 /// (same visual pattern as freqRangeSlider, minus per-file linking — there's
@@ -1426,6 +1668,28 @@ let renderView (model: Model) (dispatch: Dispatch<Message>) =
                                 ""
                                 "chart-group-delay"
                                 (empty ())
+
+                        // Same visibility rule as Group Delay: through paths
+                        // need two ends, and the section explains a missing
+                        // port layout instead of disappearing.
+                        if isTwoSided (pickerPorts model)
+                           && ok |> List.exists (fun (_, data) -> data.Option.Parameter = S) then
+                            chartSection
+                                dispatch
+                                model
+                                "IL Deviation (dB)"
+                                false
+                                IldChart
+                                (ildEnvelopeControls
+                                    dispatch
+                                    model.IldModel
+                                    model.IldEnvelope
+                                    model.IldMarginDb
+                                    model.IldMarginGen
+                                    model.TdrGateNs)
+                                ""
+                                "chart-ild"
+                                (ildStatsTable model)
 
                         let sFileData = ok |> List.map snd |> List.filter (fun data -> data.Option.Parameter = S)
 

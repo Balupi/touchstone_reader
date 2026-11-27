@@ -3,6 +3,8 @@ module TouchstoneReader.TouchstonePlot
 
 open System
 open System.Numerics
+open System.Runtime.CompilerServices
+open System.Text
 open Plotly.NET
 open Plotly.NET.LayoutObjects
 // For DynObj: two of the gate label's properties have no typed equivalent —
@@ -11,6 +13,7 @@ open DynamicObj
 open TouchstoneReader.Touchstone
 open TouchstoneReader.LimitTest
 open TouchstoneReader.PortMap
+open TouchstoneReader.Ild
 
 let private toDb (c: Complex) = 20.0 * log10 c.Magnitude
 let private toDeg (c: Complex) = c.Phase * 180.0 / Math.PI
@@ -161,21 +164,33 @@ type ChartResult =
 /// shared grid, since files can have different frequency points and
 /// interpolating would silently alter the real measured values.
 let private toCsv (xLabel: string) (yLabel: string) (series: (string * float[] * float[]) list) =
-    let maxLen = series |> List.map (fun (_, xs, _) -> xs.Length) |> List.fold max 0
+    // One StringBuilder instead of a list of cell strings per row joined
+    // twice over: the output is the same text byte for byte, but an
+    // 11,000-point overlay of several files used to allocate a list and two
+    // concatenations for every one of its rows, and this runs on the click
+    // under the WASM interpreter.
+    let columns = List.toArray series
+    let maxLen = columns |> Array.fold (fun acc (_, xs, _) -> max acc xs.Length) 0
+    let sb = StringBuilder()
 
-    let header =
-        series
-        |> List.collect (fun (label, _, _) ->
-            [ sprintf "\"%s %s\"" label xLabel |> fun s -> s.Trim()
-              sprintf "\"%s %s\"" label yLabel |> fun s -> s.Trim() ])
-        |> String.concat ","
+    columns
+    |> Array.iteri (fun c (label, _, _) ->
+        if c > 0 then sb.Append(',') |> ignore
+        sb.Append((sprintf "\"%s %s\"" label xLabel).Trim()).Append(',') |> ignore
+        sb.Append((sprintf "\"%s %s\"" label yLabel).Trim()) |> ignore)
 
-    let row r =
-        series
-        |> List.collect (fun (_, xs, ys) -> if r < xs.Length then [ string xs.[r]; string ys.[r] ] else [ ""; "" ])
-        |> String.concat ","
+    sb.Append('\n') |> ignore
 
-    header + "\n" + ([ for r in 0 .. maxLen - 1 -> row r ] |> String.concat "\n")
+    for r in 0 .. maxLen - 1 do
+        if r > 0 then sb.Append('\n') |> ignore
+
+        columns
+        |> Array.iteri (fun c (_, xs, ys) ->
+            if c > 0 then sb.Append(',') |> ignore
+            if r < xs.Length then sb.Append(string xs.[r]).Append(',').Append(string ys.[r]) |> ignore
+            else sb.Append(',') |> ignore)
+
+    sb.ToString()
 
 /// Fixed colors for the global min/max reference lines — deliberately
 /// outside `filePalette` so they never coincide with a data trace's own
@@ -195,17 +210,35 @@ let private maxColor = "#b5179e"
 /// file, which got noisy fast with several files loaded and didn't scale to
 /// "what's the worst case across everything I've loaded".
 let private extremumMarkers (xref: string) (yref: string) (unit: string) (series: (string * float[] * float[]) list) =
-    let flat =
-        [ for (_, xs, ys) in series do
-            for k in 0 .. ys.Length - 1 -> xs.[k], ys.[k] ]
+    // Straight loops over the series' own arrays, with the same comparisons
+    // List.min/List.max make, rather than flattening every point of every
+    // file into a list of tuples and mapping it twice more: on an overlay of
+    // ten 16,000-point TDR traces that was ~500,000 list cells per redraw,
+    // and the gate drag redraws TDR on every move.
+    let mutable any = false
+    let mutable xMin, xMax, yMin, yMax = 0.0, 0.0, 0.0, 0.0
 
-    match flat with
-    | [] -> [], []
-    | _ ->
-        let allX = flat |> List.map fst
-        let xMin, xMax = List.min allX, List.max allX
-        let allY = flat |> List.map snd
-        let yMin, yMax = List.min allY, List.max allY
+    for (_, xs, ys) in series do
+        for k in 0 .. ys.Length - 1 do
+            let x, y = xs.[k], ys.[k]
+
+            if not any then
+                any <- true
+                xMin <- x
+                xMax <- x
+                yMin <- y
+                yMax <- y
+            else
+                if x < xMin then xMin <- x
+                if x > xMax then xMax <- x
+                if y < yMin then yMin <- y
+                if y > yMax then yMax <- y
+
+    if not any then
+        [], []
+    else
+        // Immutable copies: the closures below can't capture the mutables.
+        let xMin, xMax, yMin, yMax = xMin, xMax, yMin, yMax
 
         let line (color: string) (y: float) =
             Shape.init (
@@ -1075,6 +1108,23 @@ let private kaiserTaper (m: int) (k: int) =
     let ratio = float k / float (m - 1)
     besselI0 (kaiserBeta * sqrt (max 0.0 (1.0 - ratio * ratio))) / kaiserI0Beta
 
+/// kaiserTaper for every bin of an m-bin spectrum, computed once per m. The
+/// taper depends on nothing but m and k, and a 40-term Bessel series per bin
+/// was over half the cost of a whole TDR impedance curve (2.3 ms of ~4 ms
+/// for 16,385 bins, natively) — paid again for every file and port on every
+/// redraw. Same values as calling kaiserTaper directly. Unsynchronized,
+/// which is fine for single-threaded Blazor WASM and the CLI; a
+/// multi-threaded caller would need a lock or a ConcurrentDictionary.
+let private kaiserTables = Collections.Generic.Dictionary<int, float[]>()
+
+let private kaiserTable (m: int) =
+    match kaiserTables.TryGetValue m with
+    | true, table -> table
+    | _ ->
+        let table = Array.init m (kaiserTaper m)
+        kaiserTables.[m] <- table
+        table
+
 /// Smallest power of 2 that is >= n.
 let private nextPow2 (n: int) =
     let mutable p = 1
@@ -1158,7 +1208,8 @@ let private tdrImpulse (taper: int -> Complex -> Complex) (nFft: int) (oneSided:
 /// tapering. See kaiserTaper for the taper shape itself.
 let private tdrImpedance (z0: float) (freqsHz: float[]) (gamma: Complex[]) =
     let oneSided, df, m, nFft = tdrOneSided freqsHz gamma
-    let impulse = oneSided |> tdrImpulse (fun k g -> g * Complex(kaiserTaper m k, 0.0)) nFft
+    let taper = kaiserTable m
+    let impulse = oneSided |> tdrImpulse (fun k g -> g * Complex(taper.[k], 0.0)) nFft
     let dt = 1.0 / (float nFft * df)
 
     let step = Array.zeroCreate<float> nFft
@@ -1173,6 +1224,53 @@ let private tdrImpedance (z0: float) (freqsHz: float[]) (gamma: Complex[]) =
     let timeNs = Array.init half (fun i -> float i * dt * 1e9)
     let impedance = step.[0 .. half - 1] |> Array.map (fun rho -> z0 * (1.0 + rho) / (1.0 - rho))
     timeNs, impedance
+
+/// Memoized TDR results, keyed on the reflection-coefficient array itself
+/// (reference identity, held weakly — an entry goes when its file does).
+/// A file's arrays only change identity when the file is reloaded or its
+/// frequency window changes (State.okFiles keeps a windowed copy stable
+/// while the window is), so these hold across redraws. What they save:
+/// dragging the TDR gate rebuilds the TDR Impedance chart on every move (its
+/// gate lines are part of the figure), which recomputed every file's whole
+/// impedance curve although only the guide lines moved; and the Gated
+/// Magnitude chart and the IL Deviation envelope ran the same gating on the
+/// same S11/S22, the envelope once more per through path. Every caller only
+/// reads the arrays these return — none may write into them.
+type private TdrImpedanceMemo =
+    { Z0: float
+      Freqs: float[]
+      TimeNs: float[]
+      Impedance: float[] }
+
+type private TdrGateMemo =
+    { Freqs: float[]
+      Df: float
+      M: int
+      NFft: int
+      Impulse: float[]
+      /// Gated responses by (loNs, hiNs). Kept small: a drag passes through
+      /// many gates and only the latest few are worth keeping.
+      Gated: Collections.Generic.Dictionary<float * float, float[] * Complex[]> }
+
+let private impedanceMemo = ConditionalWeakTable<Complex[], TdrImpedanceMemo>()
+let private gateMemo = ConditionalWeakTable<Complex[], TdrGateMemo>()
+let private maxGatesKept = 8
+
+let private tdrImpedanceCached (z0: float) (freqsHz: float[]) (gamma: Complex[]) =
+    match impedanceMemo.TryGetValue gamma with
+    | true, e when e.Z0 = z0 && obj.ReferenceEquals(e.Freqs, freqsHz) -> e.TimeNs, e.Impedance
+    | _ ->
+        let timeNs, impedance = tdrImpedance z0 freqsHz gamma
+
+        impedanceMemo.AddOrUpdate(
+            gamma,
+            { Z0 = z0
+              Freqs = freqsHz
+              TimeNs = timeNs
+              Impedance = impedance }
+        )
+
+        timeNs, impedance
 
 /// Native full causal time span (ns) of a file's TDR view — the same
 /// `dt = 1/(2·fMax)` derivation tdrImpedance uses, times the number of
@@ -1217,17 +1315,45 @@ let private gateMask (nFft: int) (dt: float) (loNs: float) (hiNs: float) (k: int
 /// spectrum almost exactly; it didn't, until the window was dropped from
 /// this path). Frequencies returned are the pipeline's own uniform grid
 /// (0..fMax, spacing df), not the original measurement's.
+///
+/// Memoized (see TdrGateMemo): the unwindowed impulse response once per
+/// file and port, the gated result per gate.
 let private tdrGatedResponse (gateNs: (float * float) option) (freqsHz: float[]) (gamma: Complex[]) =
-    let oneSided, df, m, nFft = tdrOneSided freqsHz gamma
-    let impulse = oneSided |> tdrImpulse (fun _ g -> g) nFft
+    let memo =
+        match gateMemo.TryGetValue gamma with
+        | true, e when obj.ReferenceEquals(e.Freqs, freqsHz) -> e
+        | _ ->
+            let oneSided, df, m, nFft = tdrOneSided freqsHz gamma
+
+            let e =
+                { Freqs = freqsHz
+                  Df = df
+                  M = m
+                  NFft = nFft
+                  Impulse = oneSided |> tdrImpulse (fun _ g -> g) nFft
+                  Gated = Collections.Generic.Dictionary() }
+
+            gateMemo.AddOrUpdate(gamma, e)
+            e
+
+    let df, m, nFft = memo.Df, memo.M, memo.NFft
     let dt = 1.0 / (float nFft * df)
     let half = nFft / 2
     let loNs, hiNs = defaultArg gateNs (0.0, float (half - 1) * dt * 1e9)
 
-    let gated = impulse |> Array.mapi (fun k v -> Complex(v * gateMask nFft dt loNs hiNs k, 0.0))
-    let spectrum = fft false gated
-    let freqsOutHz = Array.init m (fun k -> float k * df)
-    freqsOutHz, spectrum.[0 .. m - 1]
+    match memo.Gated.TryGetValue((loNs, hiNs)) with
+    | true, result -> result
+    | _ ->
+        let gated = memo.Impulse |> Array.mapi (fun k v -> Complex(v * gateMask nFft dt loNs hiNs k, 0.0))
+        let spectrum = fft false gated
+        let freqsOutHz = Array.init m (fun k -> float k * df)
+        let result = freqsOutHz, spectrum.[0 .. m - 1]
+
+        if memo.Gated.Count >= maxGatesKept then
+            memo.Gated.Clear()
+
+        memo.Gated.[(loNs, hiNs)] <- result
+        result
 
 /// Reflection parameters selectable for TDR: the whole diagonal (S11, S22
 /// for a 2-port file, as before — the same set the Smith chart offers, though
@@ -1333,7 +1459,7 @@ let private gateBoundaryShapes (gateNs: (float * float) option) =
 /// the one people zoom into.
 let private tdrSeriesAndTrace (label: string) (i: int) (data: TouchstoneFile) =
     let gamma = entry data i i
-    let timeNs, impedance = tdrImpedance data.Option.R data.Frequencies gamma
+    let timeNs, impedance = tdrImpedanceCached data.Option.R data.Frequencies gamma
     let name = (sprintf "%s %s" label (paramName (i, i))).Trim()
     let trace = styledLine label name timeNs impedance
     trace, (name, timeNs, impedance)
@@ -1429,6 +1555,156 @@ let tdrGatedChartMulti
                 |> Chart.withYAxisStyle "Magnitude (dB)"
 
             Some { Chart = chart; Csv = fun () -> toCsv "Frequency (GHz)" "Magnitude (dB)" series }
+
+/// Through paths selectable for the IL Deviation section — the same set
+/// Group Delay offers, for the same reason: an ILD of a crosstalk path is not
+/// something anyone specifies.
+let ildParamOrder layout (ports: int) = orderedGroup layout ports Through
+
+/// |Γ| of port `p` at each of the file's own frequency points, for the ILD
+/// envelope. Gated runs S_pp through the TDR section's gate (tdrGatedResponse,
+/// None = the full record) and interpolates the result from the pipeline's
+/// uniform grid back onto the measured one, so it lines up point for point
+/// with the ILD it bounds. Ungated takes |S_pp|'s running maximum over one
+/// ripple period (`halfWidth` points, see Ild.upperEnvelope) — the raw
+/// magnitude dips wherever the far-end echo cancels the near-end reflection,
+/// and a synthetic two-reflection line showed it: taken raw, the envelope
+/// flagged 189 of 1601 points of a ripple it had itself generated.
+let private reflectionMagnitude
+    (mode: EnvelopeMode)
+    (gateNs: (float * float) option)
+    (halfWidth: int)
+    (p: int)
+    (data: TouchstoneFile)
+    =
+    let gamma = entry data p p
+
+    match mode with
+    | EnvelopeGated ->
+        let freqsOutHz, gammaOut = tdrGatedResponse gateNs data.Frequencies gamma
+        let mags = gammaOut |> Array.map (fun c -> c.Magnitude)
+        data.Frequencies |> Array.map (interpAt freqsOutHz mags)
+    | EnvelopeUngated -> gamma |> Array.map (fun c -> c.Magnitude) |> upperEnvelope halfWidth
+    | EnvelopeOff -> gamma |> Array.map (fun c -> c.Magnitude)
+
+/// One through path of one file: its ILD, the ± bound it's tested against
+/// (envelope half-width + margin, see Ild.bound) and its statistics row.
+/// None when the fit can't be made (fewer than 3 points in the window).
+/// The envelope pairs the path's input port j with its output port i, so
+/// S31 on a 4-port file is bounded by S11 and S33, not by S11 and S22.
+let private ildCurve
+    (model: FitModel)
+    (mode: EnvelopeMode)
+    (gateNs: (float * float) option)
+    (marginDb: float)
+    (label: string)
+    ((i, j): int * int)
+    (data: TouchstoneFile)
+    =
+    let xs = data.Frequencies |> Array.map (fun f -> f / 1e9)
+    let s21Db = entry data i j |> Array.map toDb
+    let phase = entry data i j |> Array.map (fun c -> c.Phase) |> unwrap
+
+    fit model xs s21Db
+    |> Option.map (fun coeffs ->
+        let ild = deviation coeffs xs s21Db
+
+        let envelope =
+            match mode with
+            | EnvelopeOff -> None
+            | _ ->
+                let fitDb = xs |> Array.map (evalFit coeffs)
+                let halfWidth = ripplePeriodHalfWidth data.Frequencies phase
+                let gIn = reflectionMagnitude mode gateNs halfWidth j data
+                let gOut = reflectionMagnitude mode gateNs halfWidth i data
+                Some(envelopePp gIn gOut fitDb)
+
+        {| Label = label
+           Name = (sprintf "%s %s" label (paramName (i, j))).Trim()
+           TraceName = paramTraceName label i j data
+           Xs = xs
+           Ild = ild
+           Bound = envelope |> Option.map (Array.map (bound marginDb))
+           Row =
+            { Label = label
+              Param = paramName (i, j)
+              Fit = coeffs
+              Stats = stats marginDb ild envelope
+              RipplePeriods = ripplePeriodsInRange data.Frequencies phase } |})
+
+/// A dashed ± bound line in the file's own color, kept out of the legend.
+/// Named like the file's ILD trace ("<file> S21") so interop.js's
+/// _fileLabelFor maps it to the same file: hiding the file via its swatch
+/// or legend entry then hides its bounds along with its curve.
+let private boundTrace (label: string) (traceName: string) (xs: float[]) (ys: float[]) =
+    let points = Array.zip xs ys |> lttb maxPointsPerTrace
+
+    Chart.Line(
+        x = (points |> Array.map fst),
+        y = (points |> Array.map snd),
+        Name = traceName,
+        ShowLegend = false,
+        LineColor = Color.fromString (fileColor label),
+        LineDash = StyleParam.DrawingStyle.Dash,
+        LineWidth = 1.0
+    )
+
+/// Insertion Loss Deviation (dB) of the selected through paths of several
+/// labeled S-parameter files: each curve is S_ij(dB) minus a least-squares
+/// fit a0 + a1·√f + a2·f [+ a3·f², per `model`] over that file's own
+/// (windowed) frequency range —
+/// so the per-file frequency slider doubles as the fit range. With an
+/// envelope, each curve also gets a dashed ± bound from its two end
+/// reflections (see Ild.envelopePp), ungated or through the TDR gate.
+/// Returns the chart together with one statistics row per curve, which the
+/// web UI shows as a table; None if no loaded S-parameter file has any of
+/// `selected` (or every fit failed).
+let ildChartMulti
+    (model: FitModel)
+    (mode: EnvelopeMode)
+    (gateNs: (float * float) option)
+    (marginDb: float)
+    (selected: (int * int) list)
+    (files: (string * TouchstoneFile) list)
+    =
+    let curves =
+        [ for (label, data) in files do
+            if data.Option.Parameter = S then
+                for (i, j) in selected do
+                    if max i j <= data.Ports then
+                        match ildCurve model mode gateNs marginDb label (i, j) data with
+                        | Some c -> c
+                        | None -> () ]
+
+    if curves.IsEmpty then
+        None
+    else
+        let traces =
+            [ for c in curves do
+                traceOfSeries c.Label c.TraceName c.Xs c.Ild
+
+                match c.Bound with
+                | Some b ->
+                    boundTrace c.Label c.TraceName c.Xs b
+                    boundTrace c.Label c.TraceName c.Xs (b |> Array.map (fun v -> -v))
+                | None -> () ]
+
+        let series =
+            [ for c in curves do
+                c.Name, c.Xs, c.Ild
+
+                match c.Bound with
+                | Some b -> c.Name + " bound", c.Xs, b
+                | None -> () ]
+
+        let chart =
+            traces
+            |> Chart.combine
+            |> Chart.withTitle "IL Deviation (dB)"
+            |> Chart.withXAxisStyle "Frequency (GHz)"
+            |> Chart.withYAxisStyle "ILD (dB)"
+
+        Some({ Chart = chart; Csv = fun () -> toCsv "Frequency (GHz)" "ILD (dB)" series }, curves |> List.map (fun c -> c.Row))
 
 /// Opens magnitude + phase overlay charts (and, for S-parameters, a Smith chart) in the default browser.
 let show (data: TouchstoneFile) =

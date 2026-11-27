@@ -4,6 +4,7 @@ module TouchstoneReader.Web.State
 open TouchstoneReader.Touchstone
 open TouchstoneReader.LimitTest
 open TouchstoneReader.PortMap
+open TouchstoneReader.Ild
 open TouchstoneReader.TouchstonePlot
 
 type LoadedFile =
@@ -35,6 +36,7 @@ type ChartKind =
     | GroupDelayChart
     | TdrChart
     | VswrChart
+    | IldChart
 
 /// Show each file's absolute curve, or (only meaningful with 2+ files) its
 /// deviation from the pointwise mean across the loaded files.
@@ -49,6 +51,7 @@ type Model =
       SmithSelected: Set<int * int>
       GroupDelaySelected: Set<int * int>
       TdrSelected: Set<int * int>
+      IldSelected: Set<int * int>
       GroupDelayMode: DisplayMode
       ShowMagnitudeExtrema: bool
       ShowGroupDelayExtrema: bool
@@ -70,6 +73,24 @@ type Model =
       /// Bumped on every SetTdrGate/ResetTdrGate — same stale-DOM-value fix
       /// as LoadedFile.FreqRangeGen, applied to the gate's number inputs.
       TdrGateGen: int
+      /// Where the IL Deviation section's ripple envelope takes |Γ1|, |Γ2|
+      /// from — or no envelope at all. Gated reuses TdrGateNs rather than
+      /// carrying a gate of its own: it's the same S11/S22 time gate, and
+      /// the TDR section is where it can be set against the step response.
+      IldEnvelope: EnvelopeMode
+      /// Loss model of the IL Deviation fit: 3-term, or with the f² term for
+      /// cables whose loss grows faster than linear at the top of the band.
+      IldModel: FitModel
+      /// Added to the envelope's half-width before testing |ILD| against it
+      /// (see Ild.bound): de-embedding residue and fit leakage, in dB.
+      IldMarginDb: float
+      /// Same stale-DOM-value fix as TdrGateGen, for the margin input.
+      IldMarginGen: int
+      /// Statistics of the curves the IL Deviation chart last drew, pushed
+      /// in from Main.fs right after building that chart — computed once
+      /// with it rather than again in the view, since a gated envelope is a
+      /// whole FFT round trip per file and port. Not part of any cache key.
+      IldRows: IldRow list
       /// Files currently hidden via their file-list color swatch, mirrored
       /// here from interop.js's own _hiddenFiles (which stays the source of
       /// truth for what the charts show). Read only by the limit test: a
@@ -115,6 +136,7 @@ let initModel =
       SmithSelected = Set.ofList [ (1, 1) ]
       GroupDelaySelected = Set.ofList [ (2, 1) ]
       TdrSelected = Set.ofList [ (1, 1) ]
+      IldSelected = Set.ofList [ (2, 1) ]
       GroupDelayMode = Absolute
       // Min/max markers start off: they're a reading aid for one question
       // ("what's the worst value anywhere in this set?"), not something every
@@ -128,6 +150,16 @@ let initModel =
       SmoothGroupDelay = false
       TdrGateNs = None
       TdrGateGen = 0
+      // Ungated by default: needs no gate to have been set, and errs on the
+      // generous side (both |Γ| still contain the far end), so a curve
+      // flagged over it is over it for real.
+      IldEnvelope = EnvelopeUngated
+      // 3-term stays the default so nothing changes under anyone's feet;
+      // the f² term is one click away, and the section says when it's due.
+      IldModel = SqrtLinear
+      IldMarginDb = 0.01
+      IldMarginGen = 0
+      IldRows = []
       HiddenFiles = Set.empty
       LimitTables = Map.empty
       LimitsRestored = false
@@ -147,6 +179,10 @@ type Message =
     | SetSmoothGroupDelay of bool
     | SetTdrGate of loNs: float * hiNs: float
     | ResetTdrGate
+    | SetIldEnvelope of EnvelopeMode
+    | SetIldModel of FitModel
+    | SetIldMargin of float
+    | SetIldRows of IldRow list
     | SetFreqRange of fileName: string * loGHz: float * hiGHz: float
     | ResetFreqRange of fileName: string
     | SetFreqRangeLinked of fileName: string * linked: bool
@@ -307,9 +343,9 @@ let pickerLayout (model: Model) =
 let orderingLayout (model: Model) = defaultArg (pickerLayout model) EndsSplit
 
 /// The parameters a section offers. Magnitude and Phase offer the whole
-/// matrix; Smith, VSWR and TDR the reflection diagonal; Group Delay the
-/// through paths — the one list that needs the layout to have been stated,
-/// hence empty until it is.
+/// matrix; Smith, VSWR and TDR the reflection diagonal; Group Delay
+/// and IL Deviation the through paths — the lists that need the layout to
+/// have been stated, hence empty until it is.
 let paramOrderFor (model: Model) (chart: ChartKind) =
     let ports = pickerPorts model
 
@@ -323,6 +359,10 @@ let paramOrderFor (model: Model) (chart: ChartKind) =
         match pickerLayout model with
         | Some layout -> groupDelayParamOrder layout ports
         | None -> []
+    | IldChart ->
+        match pickerLayout model with
+        | Some layout -> ildParamOrder layout ports
+        | None -> []
 
 /// The selection a section reads. VSWR shares the Smith chart's.
 let selectionFor (model: Model) (chart: ChartKind) =
@@ -333,6 +373,7 @@ let selectionFor (model: Model) (chart: ChartKind) =
     | VswrChart -> model.SmithSelected
     | GroupDelayChart -> model.GroupDelaySelected
     | TdrChart -> model.TdrSelected
+    | IldChart -> model.IldSelected
 
 let private withSelection (chart: ChartKind) (selected: Set<int * int>) model =
     match chart with
@@ -342,6 +383,7 @@ let private withSelection (chart: ChartKind) (selected: Set<int * int>) model =
     | VswrChart -> { model with SmithSelected = selected }
     | GroupDelayChart -> { model with GroupDelaySelected = selected }
     | TdrChart -> { model with TdrSelected = selected }
+    | IldChart -> { model with IldSelected = selected }
 
 /// A group's parameters as far as one section offers them — what its group
 /// button switches. Empty means the button has nothing to do and is hidden.
@@ -422,6 +464,13 @@ let update message model =
             TdrGateNs = Some(min loNs hiNs, max loNs hiNs)
             TdrGateGen = model.TdrGateGen + 1 }
     | ResetTdrGate -> { model with TdrGateNs = None; TdrGateGen = model.TdrGateGen + 1 }
+    | SetIldEnvelope mode -> { model with IldEnvelope = mode }
+    | SetIldModel fitModel -> { model with IldModel = fitModel }
+    | SetIldMargin marginDb ->
+        { model with
+            IldMarginDb = max 0.0 marginDb
+            IldMarginGen = model.IldMarginGen + 1 }
+    | SetIldRows rows -> { model with IldRows = rows }
     | SetFreqRange(fileName, loGHz, hiGHz) ->
         let lo, hi = min loGHz hiGHz, max loGHz hiGHz
 
@@ -536,6 +585,24 @@ let update message model =
                 else
                     Set.add chart model.MatrixOpen }
 
+/// The last windowed copy made of each parsed file, with the bounds it was
+/// made for, held weakly against the parsed file itself. okFiles runs on
+/// every render — the view calls it, and so does each chart pass — and
+/// without this a windowed file came back as fresh arrays every time. That
+/// is cheap in itself (windowed slices), but it gives every downstream
+/// cache keyed on those arrays (the TDR memos in TouchstonePlot.fs) a new
+/// key on every render, so they could never hit while a window was set.
+let private windowMemo =
+    System.Runtime.CompilerServices.ConditionalWeakTable<TouchstoneFile, (float * float) * TouchstoneFile>()
+
+let private windowedStable (loHz: float) (hiHz: float) (data: TouchstoneFile) =
+    match windowMemo.TryGetValue data with
+    | true, ((lo, hi), cached) when lo = loHz && hi = hiHz -> cached
+    | _ ->
+        let result = windowed loHz hiHz data
+        windowMemo.AddOrUpdate(data, ((loHz, hiHz), result))
+        result
+
 /// The Ok files, paired with their filename for use as an overlay chart
 /// label, windowed down to each file's selected frequency range (if any).
 let okFiles (model: Model) =
@@ -546,7 +613,7 @@ let okFiles (model: Model) =
             | Ok data ->
                 let windowedData =
                     match f.FreqRangeGHz with
-                    | Some(lo, hi) -> windowed (lo * 1e9) (hi * 1e9) data
+                    | Some(lo, hi) -> windowedStable (lo * 1e9) (hi * 1e9) data
                     | None -> data
 
                 Some(f.FileName, windowedData)

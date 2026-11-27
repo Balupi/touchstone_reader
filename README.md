@@ -75,7 +75,7 @@ Each file's own collapsible "Details" holds:
 
 ### Charts
 
-Grouped into five collapsible sections (Magnitude open by default, the rest
+Grouped into six collapsible sections (Magnitude open by default, the rest
 collapsed), each with its own parameter picker (S11+S21 selected by default)
 scoped to what it can show. What the picker offers follows the port count of
 the loaded files, not a fixed 2-port assumption: a 2-port file gets the four
@@ -116,6 +116,32 @@ were left out.
   another), and optional Savitzky-Golay smoothing — group delay is a
   numerical derivative of phase, which amplifies whatever measurement noise
   is already in the raw data.
+- **IL Deviation (dB)** — the same through paths as Group Delay, each as
+  its deviation from a least-squares fit `a0 + a1·√f + a2·f` (dB, f in GHz:
+  skin-effect and dielectric loss plus a constant offset), optionally
+  `+ a3·f²`, over that file's selected frequency range — so the per-file
+  frequency slider is also the fit range. The `f²` term is for cables whose
+  loss grows faster than linear at the top of the band (roughness, rising
+  tan δ): without it the 3-term fit bends, puts loss at DC into `a0` (about
+  −0.045 dB on a batch of real 20 GHz assemblies) and leaves a smooth bow at
+  the low end of the range. It only absorbs ripple when the range spans few
+  ripple periods, so the table shows how many it spans and flags fewer than
+  10; it also flags `|a0| > 0.02 dB`. Optionally bounded by
+  the ripple envelope the two end reflections allow,
+  `pp = 20·log10((1+x)/(1−x))`, `x = |Γ1|·|Γ2|·|T|²` with `|T|²` from the
+  fit, drawn as dashed ± lines at `pp/2` plus a margin (default 0.01 dB, for
+  de-embedding residue). `|Γ|` comes either from the measured S11/S22
+  ("Ungated", widened to their running maximum over one ripple period,
+  since the far-end echo otherwise makes them dip below the real
+  reflection) or through the TDR section's time gate ("TDR gate", set
+  around the near-end transition). A table under the chart lists per curve
+  ILD rms (equal to its standard deviation, the fit having an offset term —
+  the same number a VNA's trace statistics show on an ILD trace), max
+  |ILD|, peak-to-peak, how many points exceed the envelope, the fit
+  coefficients and the number of ripple periods in the fit range; its own
+  **Table CSV** button downloads it (files hidden via their swatch are left
+  out, as in the table). Ripple beyond the envelope means something other than the
+  end mismatch: a mid-cable discontinuity, a resonance, or the fixture.
 - **TDR Impedance (Ω)** — the reflection coefficients (S11, S22, ... one per
   port) converted from the frequency domain to a
   time-domain impedance profile via inverse FFT: extrapolated flat down to
@@ -203,6 +229,21 @@ groupOf EndsSplit 4 (3, 1)               // Some Through
 throughParams EndsSplit 4                // [(3, 1); (4, 2)]  — i.e. S31, S42
 groupMembers EndsSplit 4 false FarEndCrosstalk   // S32, S41
 paramName (1, 11)                        // "S1,11"
+```
+
+`TouchstoneReader.Ild` — the IL Deviation math — is just as dependency-free:
+
+```fsharp
+open TouchstoneReader.Ild
+
+let freqGHz = data.Frequencies |> Array.map (fun f -> f / 1e9)
+let s21Db = entry data 2 1 |> Array.map (fun c -> 20.0 * log10 c.Magnitude)
+
+match fit SqrtLinearQuadratic freqGHz s21Db with
+| Some coeffs ->
+    let ild = deviation coeffs freqGHz s21Db        // dB, measured − fit
+    (stats 0.01 ild None).Rms                       // ILD rms
+| None -> nan
 ```
 
 ## Stripline impedance calculator

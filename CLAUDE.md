@@ -31,12 +31,13 @@ dependency-light files don't need that ceremony. `TouchstoneReader.slnx` ties th
 
 - `Touchstone.fs` / `TouchstonePlot.fs` at the repo root: pure F#, no UI dependencies. Parses Touchstone
   RF files and builds Plotly.NET charts. Shared between the CLI and the Touchstone web frontend.
-- `PortMap.fs` / `LimitTest.fs` at the repo root: pure F#, no dependencies at all — not even Plotly, which
-  is what makes them the two files in this project that can be exercised directly in `dotnet fsi` (see
-  Testing below). `PortMap.fs` turns a port count plus a stated port layout into what each Sij *means*
+- `PortMap.fs` / `LimitTest.fs` / `Ild.fs` at the repo root: pure F#, no dependencies at all — not even
+  Plotly, which is what makes them the files in this project that can be exercised directly in `dotnet fsi`
+  (see Testing below). `PortMap.fs` turns a port count plus a stated port layout into what each Sij *means*
   (reflection / through / NEXT / FEXT), the display order of a file's parameters, and each chart's default
-  selection; `LimitTest.fs` is the Keysight-style limit mask and its pass/fail evaluation. Anything
-  port-count-dependent belongs here rather than hardcoded in a chart or a view.
+  selection; `LimitTest.fs` is the Keysight-style limit mask and its pass/fail evaluation; `Ild.fs` is the
+  insertion-loss-deviation fit (`a0 + a1·√f + a2·f`, optionally `+ a3·f²`), its statistics and the two-reflection ripple
+  envelope. Anything port-count-dependent belongs here rather than hardcoded in a chart or a view.
 - `Stripline.fs` / `StriplineFdm.fs` at the repo root: pure F#, no dependencies at all. Closed-form
   asymmetric-stripline impedance (Cohn's symmetric solution, offset handled per Wadell as the parallel
   combination of the two symmetric half-structures; two dielectrics combined via capacitance-weighted
@@ -280,6 +281,18 @@ next one:
   what carries over. Before optimizing the obviously heavy work (parsing, downsampling), check what
   the *cheap-looking* helper is being called n² times.
 
+- **Memoize on array identity, and keep the identity stable.** The TDR pipeline caches per
+  reflection-coefficient array (`ConditionalWeakTable` in `TouchstonePlot.fs`: impedance curve, unwindowed
+  impulse response, gated responses per gate) and the Kaiser taper per bin count; `State.okFiles` keeps a
+  windowed file's copy stable while its window is unchanged, or those caches would see new arrays on every
+  render. Measured natively (Release, 5 files × 11,001 points, all charts): first render 485 → 345 ms, one
+  TDR-gate drag step 326 → 205 ms, magnitude CSV 94 → 55 ms; JSON and CSV output byte-identical before and
+  after across all 30 benchmarked charts. What remains of a gate-drag step is mostly Plotly.NET serializing
+  the TDR figure (16,384 points per trace), which the gate lines force on every move. Two traps when
+  benchmarking this: chart JSON differs between processes unless `setFileOrder` is called first (the
+  fallback color uses `hash` of the file name, which .NET randomizes per process), and repeated calls on the
+  same parsed files measure the warm caches — parse fresh files per iteration for a first-render number.
+
 ## F# style
 
 - **Discriminated unions, never enums.** Consistent across this codebase (`Parameter`, `ChartKind`,
@@ -364,8 +377,8 @@ then check via `preview_screenshot` / `preview_inspect` / `preview_console_logs`
   this project deliberately doesn't have — see "Why Bolero, not Fable" — and an alternative to the
   Preview MCP route above, not a replacement for it.)
 - **`dotnet fsi` on the pure files is the cheapest verification available, and the dependency-free
-  files exist partly so it stays possible.** `Touchstone.fs`, `PortMap.fs`, `LimitTest.fs` and
-  `Stripline*.fs` need no package restore at all: `#load` them in a `.fsx`, assert against known
+  files exist partly so it stays possible.** `Touchstone.fs`, `PortMap.fs`, `LimitTest.fs`, `Ild.fs`
+  and `Stripline*.fs` need no package restore at all: `#load` them in a `.fsx`, assert against known
   values, run. The N-port port-mapping logic was verified this way before a single chart or view
   touched it — ~200 assertions, including structural ones worth more than the individual cases (the
   four groups partition the S-matrix exactly, `groupOf` is symmetric in i/j, `displayOrder` is a
@@ -462,6 +475,27 @@ A few concepts that came up and are worth being comfortable with, not just patte
   algebraically regardless of `nFft` — increasing `nFft` only extends how far out in time the result
   goes (more room before wraparound aliasing), it does not sharpen the step edge. Reach for more
   *measured* bandwidth (higher fMax), not a bigger FFT, if finer time resolution is ever needed.
+- **A measured |S11| is not the near-end |Γ1| — its far-end echo beats against it at the ripple's own
+  period.** The ILD envelope (`Ild.envelopePp`) needs each end's reflection on its own. Fed the raw,
+  ungated |S11|/|S22| of a synthetic two-reflection line (|Γ| = 0.1 both ends), it flagged 189 of 1601
+  points of a ripple it had generated itself: wherever the echo cancels the near-end term, |S11| dips below
+  |Γ1| and the envelope pinches under the real ripple. "Ungated contains both ends, so it's conservative"
+  was the intuition, and it is wrong pointwise. The fix is either the TDR gate (isolates the near end) or,
+  ungated, |S11|'s running maximum over one ripple period (`Ild.upperEnvelope`, period `1/(2τ)` with τ from
+  a straight-line fit of S21's unwrapped phase) — never below |Γ1|. Same lesson as the windowing cases
+  below: check a bound against synthetic ground truth it should hold for *exactly*, not against a
+  measurement where "a few points over" looks plausible.
+- **"No higher-order fit terms, they absorb the ripple" was a rule of thumb, and real cables broke it.**
+  The ILD fit started as `a0 + a1·√f + a2·f` only. On 11 real 20 GHz coax assemblies every one failed the
+  RL envelope below ~0.3 GHz, and every one showed the same smooth +0.04 dB bow there — not ripple. The
+  tell was `a0` ≈ −0.045 dB on all of them: loss at DC, which a cable doesn't have. Their loss grows
+  faster than linear near 20 GHz, the 3-term fit bent to follow it, and the misfit landed at the low end,
+  where the envelope (|Γ| ∝ f for a small discontinuity) is narrowest. Raising f_min didn't help — the
+  bow just moved to the new lower edge, which is how to tell a model error from low-frequency physics.
+  Adding `a3·f²` put `a0` at ≈ 0 and no point failed. A parabola can only absorb ripple whose period is
+  comparable to the fit range; those cables span ~60 periods, so the table shows the count
+  (`Ild.ripplePeriodsInRange`) and flags under 10. Read a fit's coefficients for physical sense before
+  trusting its residual.
 - **lttb downsampling is a per-chart judgment call, not something to apply uniformly to every trace.**
   It was already skipped for small first-class datasets before, but got added by default to a new TDR
   chart out of habit — worth reconsidering, since TDR's native point count (2048, fixed by the FFT

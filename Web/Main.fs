@@ -7,6 +7,7 @@ open Bolero
 open Elmish
 open Plotly.NET
 open TouchstoneReader.LimitTest
+open TouchstoneReader.Ild
 open TouchstoneReader.TouchstonePlot
 open TouchstoneReader.Web.State
 open TouchstoneReader.Web.View
@@ -22,6 +23,7 @@ type App() =
     let mutable lastTdrKey: string option = None
     let mutable lastTdrGatedKey: string option = None
     let mutable lastVswrKey: string option = None
+    let mutable lastIldKey: string option = None
     // Guards against the render triggered by our own SetStatus dispatch
     // re-entering this method (Blazor calls OnAfterRenderAsync after every
     // render) and racing to redo or prematurely clear the same work.
@@ -45,9 +47,19 @@ type App() =
     /// download button instead of the CSV being pre-built on every render.
     [<JSInvokable>]
     member this.GetCsv(divId: string) : string =
-        match lastCsvThunks.TryFind divId with
-        | Some thunk -> thunk ()
-        | None -> ""
+        match divId with
+        // The IL Deviation statistics table isn't a chart: it's built from
+        // the rows the model already holds, at click time, with the same
+        // hidden-file filter the table itself applies — so the file is
+        // exactly what's on screen.
+        | "ild-stats" ->
+            currentModel.IldRows
+            |> List.filter (fun r -> not (currentModel.HiddenFiles.Contains r.Label))
+            |> rowsToCsv
+        | _ ->
+            match lastCsvThunks.TryFind divId with
+            | Some thunk -> thunk ()
+            | None -> ""
 
     /// Called from interop.js's plotly_relayout listener when the user drags
     /// one of the TDR gate's on-chart guide lines directly, instead of using
@@ -108,7 +120,7 @@ type App() =
                 lastSavedLimits <- limitsText
                 do! this.JSRuntime.InvokeVoidAsync("touchstoneInterop.saveLimits", limitsText).AsTask()
 
-            /// Snapshot of the four sections' state right now: which files are
+            /// Snapshot of the sections' state right now: which files are
             /// loaded plus each section's own selection, combined into one key
             /// per section so each can redraw independently of the others.
             let pendingWork () =
@@ -148,6 +160,7 @@ type App() =
                     let smithSelected = selectionOf SmithChart
                     let gdSelected = selectionOf GroupDelayChart
                     let tdrSelected = selectionOf TdrChart
+                    let ildSelected = selectionOf IldChart
                     let gdMode = currentModel.GroupDelayMode
                     let showMagExtrema = currentModel.ShowMagnitudeExtrema
                     let showGdExtrema = currentModel.ShowGroupDelayExtrema
@@ -160,6 +173,22 @@ type App() =
                     // the magnitude chart — the table is part of what that
                     // chart shows, exactly like the parameter selection.
                     let limitsKey = serialize (Map.toList limitTables)
+                    let ildEnvelope = currentModel.IldEnvelope
+                    let ildMarginDb = currentModel.IldMarginDb
+                    let ildModel = currentModel.IldModel
+
+                    // The TDR gate only shapes the ILD chart when its envelope
+                    // is gated — otherwise dragging the gate would rebuild a
+                    // chart it has no effect on.
+                    let ildKey =
+                        keyOf ildSelected
+                        + "##"
+                        + string ildModel
+                        + "##"
+                        + string ildEnvelope
+                        + "##"
+                        + string ildMarginDb
+                        + (if ildEnvelope = EnvelopeGated then "##" + string tdrGateNs else "")
 
                     Some
                         {| Ok = ok
@@ -176,6 +205,11 @@ type App() =
                            TdrGateNs = tdrGateNs
                            ShowVswrExtrema = showVswrExtrema
                            LimitTables = limitTables
+                           IldSelected = ildSelected
+                           IldEnvelope = ildEnvelope
+                           IldModel = ildModel
+                           IldMarginDb = ildMarginDb
+                           IldKey = ildKey
                            MagKey = keyOf magSelected + "##" + string showMagExtrema + "##" + limitsKey
                            PhaseKey = keyOf phaseSelected
                            SmithKey = keyOf smithSelected
@@ -194,7 +228,11 @@ type App() =
                     lastTdrKey <- None
                     lastTdrGatedKey <- None
                     lastVswrKey <- None
+                    lastIldKey <- None
                     lastCsvThunks <- Map.empty
+
+                    if not currentModel.IldRows.IsEmpty then
+                        this.Dispatch(SetIldRows [])
 
                     if currentModel.Status.IsSome then
                         this.Dispatch(SetStatus None)
@@ -206,6 +244,7 @@ type App() =
                     && lastTdrKey = Some w.TdrKey
                     && lastTdrGatedKey = Some w.TdrGatedKey
                     && lastVswrKey = Some w.VswrKey
+                    && lastIldKey = Some w.IldKey
                     ->
                     if currentModel.Status.IsSome then
                         this.Dispatch(SetStatus None)
@@ -241,6 +280,7 @@ type App() =
                             let needsTdr = lastTdrKey <> Some w.TdrKey
                             let needsTdrGated = lastTdrGatedKey <> Some w.TdrGatedKey
                             let needsVswr = lastVswrKey <> Some w.VswrKey
+                            let needsIld = lastIldKey <> Some w.IldKey
                             lastMagnitudeKey <- Some w.MagKey
                             lastPhaseKey <- Some w.PhaseKey
                             lastSmithKey <- Some w.SmithKey
@@ -248,6 +288,7 @@ type App() =
                             lastTdrKey <- Some w.TdrKey
                             lastTdrGatedKey <- Some w.TdrGatedKey
                             lastVswrKey <- Some w.VswrKey
+                            lastIldKey <- Some w.IldKey
 
                             let render (divId: string) (result: ChartResult) : Task =
                                 lastCsvThunks <- lastCsvThunks |> Map.add divId result.Csv
@@ -299,6 +340,13 @@ type App() =
                                 match vswrChartMulti w.ShowVswrExtrema w.SmithSelected w.Ok with
                                 | Some result -> do! render "chart-vswr" result
                                 | None -> ()
+
+                            if needsIld then
+                                match ildChartMulti w.IldModel w.IldEnvelope w.TdrGateNs w.IldMarginDb w.IldSelected w.Ok with
+                                | Some(result, rows) ->
+                                    do! render "chart-ild" result
+                                    this.Dispatch(SetIldRows rows)
+                                | None -> this.Dispatch(SetIldRows [])
 
                         this.Dispatch(SetStatus None)
                     with ex ->
