@@ -1290,82 +1290,88 @@ let private ildStatsTable (model: Model) =
                 }
             }
 
-    if rows.IsEmpty then
-        empty ()
-    else
+    // Always rendered, hidden while empty — never `if rows.IsEmpty then
+    // empty ()`. The rows arrive one render *after* the charts are drawn
+    // (Main.fs dispatches SetIldRows once the ILD chart is built), so a
+    // table that appeared only then was an element inserted before the TDR
+    // section after Plotly had already drawn into its divs; Blazor's diff
+    // then replaced those divs and both TDR charts came up empty, with no
+    // error anywhere. See "DOM diffing can wipe out externally-injected
+    // content" in CLAUDE.md.
+    div {
+        attr.``class`` "table-container mt-3"
+        attr.style (if rows.IsEmpty then "display:none;" else "")
+
+        // id "csv-ild-stats": interop.js binds every "csv-<id>" button to
+        // GetCsv("<id>"), which Main.fs answers from the model's rows.
         div {
-            attr.``class`` "table-container mt-3"
+            attr.``class`` "field is-grouped mb-2"
 
-            // id "csv-ild-stats": interop.js binds every "csv-<id>" button to
-            // GetCsv("<id>"), which Main.fs answers from the model's rows.
-            div {
-                attr.``class`` "field is-grouped mb-2"
-
-                button {
-                    attr.``class`` "button is-small is-light ml-auto"
-                    attr.id "csv-ild-stats"
-                    attr.title "Tabelle als CSV herunterladen (ausgeblendete Dateien sind nicht enthalten)"
-                    "⬇ Table CSV"
-                }
-            }
-
-            table {
-                attr.``class`` "table is-narrow is-size-7"
-
-                thead {
-                    tr {
-                        th { "File" }
-                        th { "Path" }
-                        th { "ILD rms (dB)" }
-                        th { "max |ILD| (dB)" }
-                        th { "pk-pk (dB)" }
-                        th { "Envelope" }
-                        th { "a0 (dB)" }
-                        th { "a1 (dB/√GHz)" }
-                        th { "a2 (dB/GHz)" }
-                        th { "a3 (dB/GHz²)" }
-                        th { "Ripple periods" }
-                    }
-                }
-
-                tbody {
-                    forEach rows (fun r ->
-                        tr {
-                            td {
-                                // Not colorSwatch: that one carries a
-                                // per-file element id interop.js binds the
-                                // show/hide click to, and a second copy here
-                                // would duplicate it.
-                                span {
-                                    attr.style (
-                                        sprintf
-                                            "display:inline-block; width:0.8em; height:0.8em; border-radius:50%%; background-color:%s; margin-right:0.5rem;"
-                                            (fileColor r.Label)
-                                    )
-                                }
-
-                                r.Label
-                            }
-                            td { r.Param }
-                            td { sprintf "%.4f" r.Stats.Rms }
-                            td { sprintf "%.4f" r.Stats.MaxAbs }
-                            td { sprintf "%.4f" r.Stats.PeakToPeak }
-                            envelopeCell r.Stats
-                            a0Cell r.Fit
-                            td { sprintf "%.4f" r.Fit.A1 }
-                            td { sprintf "%.5f" r.Fit.A2 }
-
-                            td {
-                                match r.Fit.Model with
-                                | SqrtLinear -> "—"
-                                | SqrtLinearQuadratic -> sprintf "%.6f" r.Fit.A3
-                            }
-
-                            periodsCell r
-                        })
-                }
+            button {
+                attr.``class`` "button is-small is-light ml-auto"
+                attr.id "csv-ild-stats"
+                attr.title "Tabelle als CSV herunterladen (ausgeblendete Dateien sind nicht enthalten)"
+                "⬇ Table CSV"
             }
         }
+
+        table {
+            attr.``class`` "table is-narrow is-size-7"
+
+            thead {
+                tr {
+                    th { "File" }
+                    th { "Path" }
+                    th { "ILD rms (dB)" }
+                    th { "max |ILD| (dB)" }
+                    th { "pk-pk (dB)" }
+                    th { "Envelope" }
+                    th { "a0 (dB)" }
+                    th { "a1 (dB/√GHz)" }
+                    th { "a2 (dB/GHz)" }
+                    th { "a3 (dB/GHz²)" }
+                    th { "Ripple periods" }
+                }
+            }
+
+            tbody {
+                forEach rows (fun r ->
+                    tr {
+                        td {
+                            // Not colorSwatch: that one carries a
+                            // per-file element id interop.js binds the
+                            // show/hide click to, and a second copy here
+                            // would duplicate it.
+                            span {
+                                attr.style (
+                                    sprintf
+                                        "display:inline-block; width:0.8em; height:0.8em; border-radius:50%%; background-color:%s; margin-right:0.5rem;"
+                                        (fileColor r.Label)
+                                )
+                            }
+
+                            r.Label
+                        }
+                        td { r.Param }
+                        td { sprintf "%.4f" r.Stats.Rms }
+                        td { sprintf "%.4f" r.Stats.MaxAbs }
+                        td { sprintf "%.4f" r.Stats.PeakToPeak }
+                        envelopeCell r.Stats
+                        a0Cell r.Fit
+                        td { sprintf "%.4f" r.Fit.A1 }
+                        td { sprintf "%.5f" r.Fit.A2 }
+
+                        td {
+                            match r.Fit.Model with
+                            | SqrtLinear -> "—"
+                            | SqrtLinearQuadratic -> sprintf "%.6f" r.Fit.A3
+                        }
+
+                        periodsCell r
+                    })
+            }
+        }
+    }
 
 /// Global time-gate control for the TDR section: a two-handle ns slider
 /// (same visual pattern as freqRangeSlider, minus per-file linking — there's

@@ -85,7 +85,11 @@ else entirely.
   Blazor doesn't know about. If a *sibling* element is conditionally inserted/removed (e.g. a status
   banner appearing above the chart), Blazor's diff can shift/repatch the chart's div and Plotly's
   content vanishes. Fix: always render the element, toggle visibility via `style="display:none"`
-  instead of conditional rendering.
+  instead of conditional rendering. This bit again with the IL Deviation statistics table: its rows
+  arrive in a message dispatched *after* the charts are drawn, so an `if rows.IsEmpty then empty ()`
+  table appeared one render too late, above the TDR section — and both TDR charts silently came up
+  empty, since their cache keys hadn't changed and nothing redrew them. Anything rendered before a chart
+  section that can change without that chart being redrawn has to keep its element structure stable.
 - **WASM is single-threaded.** Without a `do! Task.Delay 1` yield, the browser never gets a chance to
   paint a status message before synchronous CPU-heavy work (downsampling, chart building) blocks the
   thread.
